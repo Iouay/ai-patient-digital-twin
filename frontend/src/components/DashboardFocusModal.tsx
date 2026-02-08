@@ -3,6 +3,65 @@ import AvatarScene from "./AvatarScene";
 import DashboardPanel from "./DashboardPanel";
 import type { ScenarioKey, ScenarioResult } from "../sim/engine";
 
+/* ---------------- helpers ---------------- */
+
+function safeNum(n: any, fallback = 0) {
+  const x = Number(n);
+  return Number.isFinite(x) ? x : fallback;
+}
+
+function summarizeInSimpleWords(result: any, scenario: string) {
+  if (!result) return "No data available yet.";
+
+  const last = result.months?.length ? result.months.length - 1 : 12;
+
+  const sbp0 = safeNum(result.sbp_curve?.[0]);
+  const sbp1 = safeNum(result.sbp_curve?.[last]);
+  const g0 = safeNum(result.glucose_curve?.[0]);
+  const g1 = safeNum(result.glucose_curve?.[last]);
+  const c0 = safeNum(result.cholesterol_curve?.[0]);
+  const c1 = safeNum(result.cholesterol_curve?.[last]);
+  const bmi0 = safeNum(result.bmi_curve?.[0]);
+  const bmi1 = safeNum(result.bmi_curve?.[last]);
+  const r0 = safeNum(result.overall_risk_curve?.[0]);
+  const r1 = safeNum(result.risk_score);
+
+  const dSBP = Math.round(sbp1 - sbp0);
+  const dG = Math.round(g1 - g0);
+  const dC = Math.round(c1 - c0);
+  const dBMI = Math.round((bmi1 - bmi0) * 10) / 10;
+  const dR = Math.round(r1 - r0);
+
+  const better = (x: number) =>
+    x < 0 ? "improved" : x > 0 ? "got worse" : "stayed stable";
+  const sign = (x: number, unit = "") => `${x > 0 ? "+" : ""}${x}${unit}`;
+
+  // Pick top driver by absolute change
+  const drivers = [
+    { k: "blood pressure", v: Math.abs(dSBP), d: dSBP },
+    { k: "glucose", v: Math.abs(dG), d: dG },
+    { k: "cholesterol", v: Math.abs(dC), d: dC },
+    { k: "body weight (BMI)", v: Math.abs(dBMI), d: dBMI },
+  ].sort((a, b) => b.v - a.v);
+
+  const main = drivers[0];
+
+  const name =
+    scenario === "A" ? "Treatment A" : scenario === "B" ? "Treatment B" : "No treatment";
+
+  return (
+    `Here is a simple explanation for ${name}. ` +
+    `Over 12 months, the overall risk score ${better(dR)} by ${sign(dR)} points. ` +
+    `Blood pressure ${better(dSBP)} by ${sign(dSBP, " mmHg")}. ` +
+    `Glucose ${better(dG)} by ${sign(dG, " mg/dL")}. ` +
+    `Cholesterol ${better(dC)} by ${sign(dC, " mg/dL")}. ` +
+    `BMI ${better(dBMI)} by ${sign(dBMI)}. ` +
+    `The biggest change comes from ${main.k}, which ${
+      main.d < 0 ? "improves" : "worsens"
+    } the most compared to baseline.`
+  );
+}
+
 type ExplainPayload = {
   scenario: ScenarioKey;
   winner?: ScenarioKey;
@@ -33,7 +92,7 @@ export default function DashboardFocusModal({
 
   const canSpeak = typeof window !== "undefined" && "speechSynthesis" in window;
 
-  // Load available voices
+  // Load available voices when modal opens
   useEffect(() => {
     if (!open) return;
     if (!canSpeak) return;
@@ -41,7 +100,8 @@ export default function DashboardFocusModal({
     const load = () => {
       const v = window.speechSynthesis.getVoices();
       setVoices(v);
-      // pick a French voice if possible
+
+      // pick a French voice if possible, otherwise first available
       const fr = v.find((x) => x.lang?.toLowerCase().startsWith("fr"));
       setVoiceId((prev) => prev || fr?.voiceURI || v[0]?.voiceURI || "");
     };
@@ -55,7 +115,7 @@ export default function DashboardFocusModal({
     };
   }, [open, canSpeak]);
 
-  // Stop voice when modal closes
+  // Stop voice & reset state when modal closes
   useEffect(() => {
     if (!open && canSpeak) window.speechSynthesis.cancel();
     if (!open) setSpeaking(false);
@@ -66,11 +126,8 @@ export default function DashboardFocusModal({
     return voices.find((v) => v.voiceURI === voiceId) || voices[0];
   }, [voices, voiceId]);
 
-  if (!open) return null;
-
   async function fetchAiExplanation(payload: ExplainPayload): Promise<string> {
-    // ✅ Option A (recommended): you create a backend route that calls OpenAI safely
-    // Replace "/api/explain" with your endpoint when ready.
+    // ✅ Recommended: backend route that calls OpenAI safely
     try {
       const res = await fetch("/api/explain", {
         method: "POST",
@@ -83,11 +140,12 @@ export default function DashboardFocusModal({
       if (!data?.text) throw new Error("Bad response");
       return data.text;
     } catch {
-      // ✅ Fallback (no backend yet): use plain_summary / clinician_summary
+      // ✅ Fallback: use summaries already in result
       const base =
         payload.result?.plain_summary ||
         payload.result?.clinician_summary ||
         "Pas assez de données. Lance une simulation, puis rouvre le dashboard.";
+
       return [
         "Ok, je t’explique simplement :",
         base,
@@ -97,14 +155,16 @@ export default function DashboardFocusModal({
     }
   }
 
-  function speak(text: string) {
+  function speak(text: string, lang?: string) {
     if (!canSpeak) return;
+
     window.speechSynthesis.cancel();
 
     const utt = new SpeechSynthesisUtterance(text);
     if (selectedVoice) utt.voice = selectedVoice;
+
     utt.rate = rate;
-    utt.lang = selectedVoice?.lang || "fr-FR";
+    utt.lang = lang || selectedVoice?.lang || "fr-FR";
 
     utt.onstart = () => setSpeaking(true);
     utt.onend = () => setSpeaking(false);
@@ -118,6 +178,16 @@ export default function DashboardFocusModal({
     window.speechSynthesis.cancel();
     setSpeaking(false);
   }
+
+  function copyToClipboard(text: string) {
+    try {
+      navigator.clipboard?.writeText(text);
+    } catch {
+      // ignore (permissions / unsupported)
+    }
+  }
+
+  if (!open) return null;
 
   return (
     <div style={overlay} onClick={onClose}>
@@ -134,7 +204,12 @@ export default function DashboardFocusModal({
         <div style={body}>
           {/* LEFT */}
           <div style={left}>
-            <AvatarScene winner={winner} selected={scenario} onSelect={() => {}} onOpenMenu={() => {}} />
+            <AvatarScene
+              winner={winner}
+              selected={scenario}
+              onSelect={() => {}}
+              onOpenMenu={() => {}}
+            />
             <div style={{ fontSize: 12, opacity: 0.6, marginTop: 10 }}>
               Le scenario focus est: <b>{scenario}</b>
             </div>
@@ -185,24 +260,35 @@ export default function DashboardFocusModal({
                 </button>
 
                 <button
-                  style={aiBtnGhost}
+                  style={aiBtn}
                   type="button"
-                  disabled={!speaking}
-                  onClick={stopSpeak}
+                  disabled={!canSpeak}
+                  onClick={() => {
+                    const text = result
+                      ? summarizeInSimpleWords(result, String(scenario))
+                      : "No data available yet.";
+                    setAiText(text);
+                    speak(text, "en-US");
+                  }}
                 >
-                  ⏹️ Stop
+                  Explain with voice
                 </button>
 
                 <button
                   style={aiBtnGhost}
                   type="button"
-                  disabled={!aiText}
                   onClick={() => {
-                    if (!aiText) return;
-                    navigator.clipboard?.writeText(aiText);
+                    const text =
+                      aiText || summarizeInSimpleWords(result, String(scenario));
+                    setAiText(text);
+                    copyToClipboard(text);
                   }}
                 >
-                  Copier
+                  Copy
+                </button>
+
+                <button style={aiBtnGhost} type="button" onClick={stopSpeak} disabled={!canSpeak}>
+                  {speaking ? "Stop" : "Stop voice"}
                 </button>
               </div>
 
@@ -218,7 +304,11 @@ export default function DashboardFocusModal({
                   >
                     {voices.length ? (
                       voices
-                        .filter((v) => v.lang?.toLowerCase().startsWith("fr") || v.lang?.toLowerCase().startsWith("en"))
+                        .filter(
+                          (v) =>
+                            v.lang?.toLowerCase().startsWith("fr") ||
+                            v.lang?.toLowerCase().startsWith("en")
+                        )
                         .map((v) => (
                           <option key={v.voiceURI} value={v.voiceURI}>
                             {v.name} ({v.lang})
@@ -240,6 +330,7 @@ export default function DashboardFocusModal({
                     value={rate}
                     onChange={(e) => setRate(Number(e.target.value))}
                     style={{ width: 220 }}
+                    disabled={!canSpeak}
                   />
                   <div style={{ fontSize: 12, opacity: 0.7 }}>{rate.toFixed(2)}×</div>
                 </div>
